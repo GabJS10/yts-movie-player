@@ -82,7 +82,7 @@ curl --location 'https://yts.gg/api/v2/list_movies.json?query_term=matrix&limit=
 - El reparto (`with_cast=true`) viene como `cast[]` con `name`, `character_name`, `url_small_image` e `imdb_code`.
 - `movie_details` con `with_images=true` agrega `medium/large_screenshot_image1..3`.
 - `movie_suggestions` devuelve `movie_count: 0` aunque traiga películas (normalmente 4): ignorar ese contador y usar `movies.length`.
-- Las imágenes `https://yts.gg/assets/...` responden **301 → `https://img.yts.gg/assets/...`**. El cliente debe seguir redirecciones; la lista de dominios permitidos para el caché de imágenes incluye `img.yts.gg`.
+- Las imágenes `https://yts.gg/assets/...` responden **301 → `https://img.yts.gg/assets/...`**. El cliente debe seguir redirecciones; el caché de imágenes y la descarga de `.torrent` aceptan cualquier host público (YTS cambia de dominio a menudo, p. ej. `yts.pw` → `img.yts.pw`) y bloquean los de red local salvo los de las URLs base de la API (ver `host_allowed` en `src-tauri/src/images.rs`).
 - Con la URL base nueva (`movies-api.accel.li`) el `status_message` ya no trae el aviso de mudanza, pero las imágenes siguen en dominios `yts.gg`.
 - En `movie_suggestions` los torrents **no** traen `type` (→ `source: "web"`) y las películas no traen `large_cover_image` (→ se usa la mediana).
 - Un `movie_id` inexistente devuelve `status: "ok"` con `movie.id = 0` y campos `null` → el backend lo trata como `not_found` (y descarta los `id = 0` de las sugerencias).

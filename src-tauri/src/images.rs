@@ -3,6 +3,7 @@
 //! the hash, downloads the image once into `cache/img/<hash>` and serves it from disk.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -11,12 +12,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::redirect;
 use sha2::{Digest, Sha256};
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::{AppError, AppResult};
-
-/// Image hosts that are always allowed, besides the hosts of the API base URLs.
-pub const YTS_IMAGE_HOSTS: [&str; 2] = ["yts.gg", "img.yts.gg"];
 
 const HASH_LEN: usize = 32;
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -91,15 +89,13 @@ impl ImageStore {
         })
     }
 
-    /// Default allowlist: the YTS image hosts plus the hosts of the API base URLs.
+    /// Extra allowed hosts: those of the API base URLs, which may be local (E2E, mirrors).
+    /// Public hosts need no entry (see [`host_allowed`]).
     pub fn default_allowed_hosts(base_urls: &[String]) -> Vec<String> {
-        let mut hosts: Vec<String> = YTS_IMAGE_HOSTS.iter().map(|h| h.to_string()).collect();
-        hosts.extend(
-            base_urls
-                .iter()
-                .filter_map(|u| Url::parse(u).ok()?.host_str().map(str::to_owned)),
-        );
-        hosts
+        base_urls
+            .iter()
+            .filter_map(|u| Url::parse(u).ok()?.host_str().map(str::to_owned))
+            .collect()
     }
 
     /// Replaces the allowed image hosts (see [`Self::default_allowed_hosts`]).
@@ -232,8 +228,58 @@ pub fn restricted_client(
         .map_err(|e| AppError::Internal(format!("http client: {e}")))
 }
 
+/// Any public host is allowed (YTS moves its image and torrent domains often); private,
+/// loopback and LAN hosts only when they are in `hosts` (the API base URLs), so a bad
+/// mirror can't point the app at the local network.
 pub fn host_allowed(hosts: &HostAllowlist, url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| hosts.contains(h))
+    matches!(url.scheme(), "http" | "https")
+        && (url.host_str().is_some_and(|h| hosts.contains(h))
+            || url.host().is_some_and(|h| is_public_host(&h)))
+}
+
+// shortcut: checks the literal host, not the address a domain resolves to (DNS rebinding);
+// upgrade to a custom reqwest resolver if that threat matters.
+fn is_public_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(d) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d.contains('.')
+                && ![
+                    ".localhost",
+                    ".local",
+                    ".lan",
+                    ".home",
+                    ".internal",
+                    ".arpa",
+                ]
+                .iter()
+                .any(|s| d.ends_with(s))
+                && d.parse::<IpAddr>().is_err()
+        }
+        Host::Ipv4(ip) => is_public_v4(ip),
+        Host::Ipv6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => is_public_v4(&v4),
+            None => {
+                let seg = ip.segments()[0];
+                !(ip.is_loopback()
+                    || ip.is_unspecified()
+                    || (seg & 0xfe00) == 0xfc00 // unique local
+                    || (seg & 0xffc0) == 0xfe80) // link local
+            }
+        },
+    }
+}
+
+fn is_public_v4(ip: &Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))) // CGNAT
 }
 
 /// Writes to a temporary file and renames it, so concurrent readers never see partial data.
@@ -295,17 +341,36 @@ mod tests {
         let ok = |u: &str| host_allowed(&store.allowed_hosts, &Url::parse(u).unwrap());
         assert!(ok("https://yts.gg/a.jpg"));
         assert!(ok("https://img.yts.gg/a.jpg"));
-        assert!(ok("https://movies-api.accel.li/a.jpg"));
-        assert!(!ok("https://evil.example/a.jpg"));
+        // Any public host: YTS keeps changing domains.
+        assert!(ok("https://img.yts.pw/a.jpg"));
+        assert!(ok("https://8.8.8.8/a.jpg"));
         assert!(!ok("ftp://yts.gg/a.jpg"));
+        for blocked in [
+            "http://localhost/a.jpg",
+            "http://foo.localhost/a.jpg",
+            "http://router/a.jpg",
+            "http://nas.local/a.jpg",
+            "http://127.0.0.1:8080/a.jpg",
+            "http://10.0.0.1/a.jpg",
+            "http://192.168.1.1/a.jpg",
+            "http://172.16.0.1/a.jpg",
+            "http://169.254.169.254/a.jpg",
+            "http://100.64.0.1/a.jpg",
+            "http://0.0.0.0/a.jpg",
+            "http://[::1]/a.jpg",
+            "http://[fd00::1]/a.jpg",
+            "http://[fe80::1]/a.jpg",
+            "http://[::ffff:192.168.1.1]/a.jpg",
+        ] {
+            assert!(!ok(blocked), "{blocked}");
+        }
 
-        // Replaced at runtime (new API base URLs in Settings).
+        // Local hosts only when they are API base URLs (E2E, local mirrors).
         store.set_allowed_hosts(ImageStore::default_allowed_hosts(&[
-            "https://mirror.example/api/v2/".into(),
+            "http://127.0.0.1:4000/api/v2/".into(),
         ]));
-        assert!(ok("https://MIRROR.example/a.jpg"));
-        assert!(ok("https://img.yts.gg/a.jpg"));
-        assert!(!ok("https://movies-api.accel.li/a.jpg"));
+        assert!(ok("http://127.0.0.1:4000/a.jpg"));
+        assert!(!ok("http://192.168.1.1/a.jpg"));
     }
 
     #[test]
