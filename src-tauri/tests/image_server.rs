@@ -87,7 +87,7 @@ async fn disallowed_host_is_forbidden() {
     let h = start().await;
     let local = h
         .images
-        .local_url(Some("https://evil.example/cover.jpg"))
+        .local_url(Some("http://192.168.1.1/cover.jpg"))
         .unwrap();
     assert_eq!(reqwest::get(&local).await.unwrap().status(), 403);
 }
@@ -97,7 +97,7 @@ async fn redirect_to_disallowed_host_fails() {
     let upstream = MockServer::start().await;
     Mock::given(path("/assets/cover.jpg"))
         .respond_with(
-            ResponseTemplate::new(301).insert_header("location", "https://evil.example/x.jpg"),
+            ResponseTemplate::new(301).insert_header("location", "http://10.0.0.1/x.jpg"),
         )
         .mount(&upstream)
         .await;
