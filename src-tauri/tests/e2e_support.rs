@@ -19,13 +19,21 @@ use yts_player_lib::stream;
 use yts_player_lib::torrent::{EngineConfig, StreamRequest, TorrentEngine};
 use yts_player_lib::types::{StreamPhase, VideoCodec};
 
-/// `target/<profile>/examples/e2e_seeder`, built by `cargo test` with the other targets.
+/// `<profile>/examples/e2e_seeder`, built by `cargo test` with the other targets. Searched
+/// upwards: newer Cargo puts the test binary deeper (`target/debug/build/<pkg>/<hash>/…`).
 fn seeder_bin() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().and_then(|deps| deps.parent()).unwrap();
-    profile_dir
-        .join("examples")
-        .join(format!("e2e_seeder{}", std::env::consts::EXE_SUFFIX))
+    let rel = PathBuf::from("examples").join(format!("e2e_seeder{}", std::env::consts::EXE_SUFFIX));
+    exe.ancestors()
+        .map(|dir| dir.join(&rel))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "build the example first: no {} above {}",
+                rel.display(),
+                exe.display()
+            )
+        })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
