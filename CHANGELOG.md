@@ -2,6 +2,11 @@
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); [semantic](https://semver.org/) versioning.
 
+## [1.2.4] - 2026-12-04
+
+### Fixed
+- Posters and backgrounds were not shown, and `.torrent` files could not be downloaded, after YTS moved to a new domain. The app now accepts images and torrent files from any public host, so future domain changes don't break it. It still refuses to connect to the local network.
+
 ## [1.2.3] - 2026-10-13
 
 ### Fixed
