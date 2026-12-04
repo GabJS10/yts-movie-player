@@ -212,9 +212,9 @@ async fn streams_video_from_torrent_file_with_ranges_and_phases() {
     assert!(body == seeder.video, "full body differs");
 
     // Unknown file index / infohash → 404.
-    let wrong_idx = session
-        .stream_url
-        .replace(&format!("/{file_idx}"), &format!("/{}", file_idx + 1));
+    // Only the last segment: a plain replace of "/1" also hits "//127.0.0.1".
+    let (base, _) = session.stream_url.rsplit_once('/').unwrap();
+    let wrong_idx = format!("{base}/{}", file_idx + 1);
     assert_eq!(get(&wrong_idx, None).await.0, 404);
 
     stats.extend(collect_until_done(&mut rx).await);
