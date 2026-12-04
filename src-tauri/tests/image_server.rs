@@ -96,9 +96,7 @@ async fn disallowed_host_is_forbidden() {
 async fn redirect_to_disallowed_host_fails() {
     let upstream = MockServer::start().await;
     Mock::given(path("/assets/cover.jpg"))
-        .respond_with(
-            ResponseTemplate::new(301).insert_header("location", "http://10.0.0.1/x.jpg"),
-        )
+        .respond_with(ResponseTemplate::new(301).insert_header("location", "http://10.0.0.1/x.jpg"))
         .mount(&upstream)
         .await;
     let h = start().await;

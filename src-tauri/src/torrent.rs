@@ -35,7 +35,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::error::{AppError, AppResult};
-use crate::images::{host_allowed, restricted_client, HostAllowlist};
+use crate::images::{host_allowed, read_capped, restricted_client, HostAllowlist};
 use crate::platform::retry_locked;
 use crate::types::{
     BackgroundError, PieceMapWindow, StreamPhase, StreamSession, StreamSource, TorrentStats,
@@ -76,6 +76,9 @@ pub const PIECE_MAP_CELLS: usize = 200;
 
 /// Bytes covered by `pieceMap`, starting at the read position.
 pub const PIECE_MAP_WINDOW: u64 = 64 * 1024 * 1024;
+
+/// A `.torrent` is a few KB to a few MB; anything bigger is not one.
+const MAX_TORRENT_FILE_BYTES: usize = 10 * 1024 * 1024;
 
 const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "mkv", "m4v", "webm", "avi", "mov", "ts"];
 
@@ -1656,9 +1659,11 @@ impl TorrentEngine {
                 .http
                 .get(url.clone())
                 .send()
-                .await?
-                .error_for_status()?;
-            resp.bytes().await
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| e.to_string())?;
+            // Any public host can answer now, so don't buffer an unbounded body.
+            read_capped(resp, MAX_TORRENT_FILE_BYTES).await
         }
         .await;
         match result {

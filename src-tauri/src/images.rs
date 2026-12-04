@@ -3,13 +3,14 @@
 //! the hash, downloads the image once into `cache/img/<hash>` and serves it from disk.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
@@ -186,30 +187,58 @@ impl ImageStore {
         if !resp.status().is_success() {
             return Err(ImageError::Upstream(format!("status {}", resp.status())));
         }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_IMAGE_BYTES as u64)
-        {
-            return Err(ImageError::Upstream("image too large".into()));
-        }
-        let data = resp
-            .bytes()
+        read_capped(resp, MAX_IMAGE_BYTES)
             .await
-            .map_err(|e| ImageError::Upstream(e.to_string()))?;
-        if data.len() > MAX_IMAGE_BYTES {
-            return Err(ImageError::Upstream("image too large".into()));
-        }
-        Ok(data)
+            .map_err(ImageError::Upstream)
     }
 }
 
-/// HTTP client that only follows redirects towards `hosts` (yts.gg → img.yts.gg).
+/// Reads the body, giving up as soon as it passes `max` bytes (chunked bodies too).
+pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Bytes, String> {
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err("response too large".into());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len() + chunk.len() > max {
+            return Err("response too large".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.into())
+}
+
+/// Resolves names and keeps only public addresses, and the client connects only to those,
+/// so a public-looking name can't reach the local network (DNS rebinding included).
+/// Hosts in the allowlist (API base URLs) may resolve to any address.
+struct PublicResolver(HostAllowlist);
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let trusted = self.0.contains(&host);
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| trusted || is_public_ip(&a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// HTTP client that only follows redirects towards allowed hosts (see [`host_allowed`])
+/// and only connects to public addresses (see [`PublicResolver`]).
 /// Callers must still check the host of the initial URL with [`host_allowed`].
 pub fn restricted_client(
     hosts: HostAllowlist,
     connect_timeout: Duration,
     timeout: Duration,
 ) -> AppResult<reqwest::Client> {
+    let hosts_for_dns = hosts.clone();
     let policy = redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
@@ -224,6 +253,7 @@ pub fn restricted_client(
         .connect_timeout(connect_timeout)
         .timeout(timeout)
         .redirect(policy)
+        .dns_resolver(Arc::new(PublicResolver(hosts_for_dns)))
         .build()
         .map_err(|e| AppError::Internal(format!("http client: {e}")))
 }
@@ -237,8 +267,7 @@ pub fn host_allowed(hosts: &HostAllowlist, url: &Url) -> bool {
             || url.host().is_some_and(|h| is_public_host(&h)))
 }
 
-// shortcut: checks the literal host, not the address a domain resolves to (DNS rebinding);
-// upgrade to a custom reqwest resolver if that threat matters.
+// Names are also checked after resolution by [`PublicResolver`].
 fn is_public_host(host: &Host<&str>) -> bool {
     match host {
         Host::Domain(d) => {
@@ -256,8 +285,15 @@ fn is_public_host(host: &Host<&str>) -> bool {
                 .any(|s| d.ends_with(s))
                 && d.parse::<IpAddr>().is_err()
         }
-        Host::Ipv4(ip) => is_public_v4(ip),
-        Host::Ipv6(ip) => match ip.to_ipv4_mapped() {
+        Host::Ipv4(ip) => is_public_ip(&IpAddr::V4(*ip)),
+        Host::Ipv6(ip) => is_public_ip(&IpAddr::V6(*ip)),
+    }
+}
+
+fn is_public_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
             Some(v4) => is_public_v4(&v4),
             None => {
                 let seg = ip.segments()[0];
@@ -279,7 +315,8 @@ fn is_public_v4(ip: &Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_documentation()
         || a == 0
-        || (a == 100 && (64..128).contains(&b))) // CGNAT
+        || (a == 100 && (64..128).contains(&b)) // CGNAT
+        || (a == 198 && (b & 0xfe) == 18)) // benchmarking, 198.18.0.0/15
 }
 
 /// Writes to a temporary file and renames it, so concurrent readers never see partial data.
@@ -344,6 +381,8 @@ mod tests {
         // Any public host: YTS keeps changing domains.
         assert!(ok("https://img.yts.pw/a.jpg"));
         assert!(ok("https://8.8.8.8/a.jpg"));
+        assert!(ok("https://198.17.255.255/a.jpg"));
+        assert!(ok("https://198.20.0.1/a.jpg"));
         assert!(!ok("ftp://yts.gg/a.jpg"));
         for blocked in [
             "http://localhost/a.jpg",
@@ -361,6 +400,9 @@ mod tests {
             "http://[fd00::1]/a.jpg",
             "http://[fe80::1]/a.jpg",
             "http://[::ffff:192.168.1.1]/a.jpg",
+            "http://198.18.0.1/a.jpg",
+            "http://198.19.255.255/a.jpg",
+            "http://[::ffff:198.18.0.1]/a.jpg",
         ] {
             assert!(!ok(blocked), "{blocked}");
         }
@@ -371,6 +413,35 @@ mod tests {
         ]));
         assert!(ok("http://127.0.0.1:4000/a.jpg"));
         assert!(!ok("http://192.168.1.1/a.jpg"));
+    }
+
+    #[tokio::test]
+    async fn resolver_drops_local_addresses_unless_trusted() {
+        let resolve = |trusted: Vec<String>| {
+            PublicResolver(HostAllowlist::new(trusted)).resolve("localhost".parse().unwrap())
+        };
+        assert!(resolve(vec![]).await.is_err());
+        assert!(resolve(vec!["localhost".into()])
+            .await
+            .unwrap()
+            .next()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn read_capped_stops_at_the_limit() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/x"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 100]))
+            .mount(&server)
+            .await;
+        let get = || reqwest::get(format!("{}/x", server.uri()));
+        assert_eq!(
+            read_capped(get().await.unwrap(), 100).await.unwrap().len(),
+            100
+        );
+        assert!(read_capped(get().await.unwrap(), 99).await.is_err());
     }
 
     #[test]
